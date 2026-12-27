@@ -1,0 +1,838 @@
+import {
+  DEFAULT_ENGINE_SETTINGS,
+  estimateMessageTokens,
+  estimateTextTokens,
+  evaluateGate,
+} from './gate.js'
+import { CacheDebt } from './debt.js'
+import { HorizonTracker } from './horizon.js'
+import { applyHsaEmptyWrapper } from './hsa.js'
+import {
+  countLines,
+  extractArtifactInfo,
+  formatByteSize,
+  formatCodemodeProvenance,
+  formatPagedOutHandle,
+  formatRefId,
+  VirtualContextStore,
+} from './store.js'
+// Discount on reclaimable tokens when judging whether a fold clears the ceiling: the
+// chars/4 estimate is optimistic, so a fold only cancels Pi compaction when it clears
+// with slack. See canEmergencyFold.
+const EMERGENCY_RECLAIM_DISCOUNT = 0.8
+const SHELL_ERROR_PATTERN = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'exec', 'shell'])
+function isToolResultMessage(message) {
+  return (
+    message.role === 'toolResult' &&
+    typeof message.toolCallId === 'string' &&
+    message.toolCallId.length > 0
+  )
+}
+function isTextBlock(block) {
+  return (
+    block !== null &&
+    typeof block === 'object' &&
+    block.type === 'text' &&
+    typeof block.text === 'string'
+  )
+}
+function extractTextAndMedia(content) {
+  if (typeof content === 'string') {
+    return { text: content, hasNonText: false }
+  }
+  if (!Array.isArray(content)) {
+    return { text: '', hasNonText: false }
+  }
+  const parts = []
+  let hasNonText = false
+  for (const item of content) {
+    if (isTextBlock(item)) {
+      parts.push(item.text)
+    } else {
+      hasNonText = true
+    }
+  }
+  return { text: parts.join('\n'), hasNonText }
+}
+function isShellErrorOutput(toolName, text) {
+  if (!SHELL_TOOLS.has(toolName.trim().toLowerCase())) {
+    return false
+  }
+  return SHELL_ERROR_PATTERN.test(text)
+}
+/**
+ * Returns the first index belonging to the hot recency window.
+ * Bounded by BOTH `hotWindowTurns` AND optional `maxHotTokens` (while always protecting
+ * at least `minHotTurns` trailing assistant turns) so large tool payloads on tight windows
+ * cannot lock 90%+ of the context inside the hot zone.
+ */
+export function computeHotStartIndex(messages, hotWindowTurns, options = {}) {
+  if (hotWindowTurns <= 0) {
+    return messages.length
+  }
+  const minHotTurns = Math.min(hotWindowTurns, Math.max(1, options.minHotTurns ?? 2))
+  const maxHotTokens =
+    options.maxHotTokens !== undefined &&
+    Number.isFinite(options.maxHotTokens) &&
+    options.maxHotTokens > 0
+      ? options.maxHotTokens
+      : undefined
+  let turnsSeen = 0
+  let hotTokens = 0
+  let lastTurnStartIndex = messages.length
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    hotTokens += options.projectedTokensPerMessage?.[i] ?? 0
+    if (msg && msg.role === 'assistant') {
+      // If including this older turn would exceed maxHotTokens and we already protected
+      // at least minHotTurns newer turns, keep the cut at the newer turn boundary.
+      if (
+        maxHotTokens !== undefined &&
+        turnsSeen >= minHotTurns &&
+        hotTokens > maxHotTokens &&
+        lastTurnStartIndex < messages.length
+      ) {
+        return lastTurnStartIndex
+      }
+      turnsSeen += 1
+      lastTurnStartIndex = i
+      if (turnsSeen >= hotWindowTurns) {
+        return i
+      }
+    }
+  }
+  return 0
+}
+function extractToolCallInputsFromMessages(messages) {
+  const map = new Map()
+  for (const msg of messages) {
+    if (msg.role !== 'assistant' || !Array.isArray(msg.content)) {
+      continue
+    }
+    for (const item of msg.content) {
+      if (item === null || typeof item !== 'object') continue
+      const block = item
+      if (block.type === 'toolCall' && typeof block.id === 'string' && block.id.length > 0) {
+        const args =
+          block.arguments !== null &&
+          typeof block.arguments === 'object' &&
+          !Array.isArray(block.arguments)
+            ? block.arguments
+            : {}
+        map.set(block.id, {
+          name: typeof block.name === 'string' ? block.name : undefined,
+          input: args,
+        })
+      }
+    }
+  }
+  return map
+}
+function isCheckpointObject(value) {
+  if (value === null || typeof value !== 'object') {
+    return false
+  }
+  const obj = value
+  return (
+    obj.version === 1 &&
+    typeof obj.sessionId === 'string' &&
+    typeof obj.nextRefSeq === 'number' &&
+    obj.foldedMap !== null &&
+    typeof obj.foldedMap === 'object' &&
+    Array.isArray(obj.pinnedArtifacts) &&
+    obj.refs !== null &&
+    typeof obj.refs === 'object' &&
+    obj.toolCallToRef !== null &&
+    typeof obj.toolCallToRef === 'object' &&
+    Array.isArray(obj.manifest)
+  )
+}
+export class VirtualContextEngine {
+  config
+  store
+  nextRefSeq = 1
+  foldedMap = {}
+  pinnedArtifacts = new Set()
+  refs = {}
+  toolCallToRef = {}
+  toolCallMeta = {}
+  manifest = []
+  horizon = new HorizonTracker()
+  debt = new CacheDebt()
+  // No compaction yet is "long cooled down", so the first eligible request is not blocked.
+  requestsSinceFlush = Number.POSITIVE_INFINITY
+  userMessageCount = 0
+  userMessageCountKnown = false
+  flushCount = 0
+  faultCount = 0
+  tokensSavedTotal = 0
+  constructor(configInput) {
+    this.config = {
+      ...DEFAULT_ENGINE_SETTINGS,
+      ...configInput,
+    }
+    this.store = new VirtualContextStore(this.config.storageRoot, this.config.sessionId)
+    this.nextRefSeq = Math.max(1, this.store.getMaxRefSeq() + 1)
+  }
+  recordAndWrapToolResult(input) {
+    let effectiveContent = input.content
+    let wrappedTextContent
+    let didWrapHsa = false
+    if (this.config.enableHsaEmptyWrap) {
+      const hsa = applyHsaEmptyWrapper(input.toolName, input.content, input.isError)
+      if (hsa.wrapped && hsa.content) {
+        effectiveContent = hsa.content
+        wrappedTextContent = hsa.content
+        didWrapHsa = true
+      }
+    }
+    // Nested calls (e.g. inside codemode) never appear as top-level transcript toolResults.
+    if (input.parentToolCallId) {
+      return {
+        wrappedContent: wrappedTextContent,
+        didWrapHsa,
+        detectedFault: false,
+      }
+    }
+    // read_ref results are demand-paged tail payloads and must never be recursively folded.
+    if (input.toolName === 'read_ref') {
+      return {
+        wrappedContent: wrappedTextContent,
+        didWrapHsa,
+        detectedFault: false,
+      }
+    }
+    const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent)
+    const { artifactKey, summaryTarget } = extractArtifactInfo(input.toolName, input.input)
+    // Fault detection: re-reading an artifact that was previously folded pins it without
+    // mutating the historical folded handle.
+    let detectedFault = false
+    if (this.hasFoldedArtifact(artifactKey)) {
+      detectedFault = true
+      this.faultCount += 1
+      this.pinnedArtifacts.add(artifactKey)
+    }
+    const existingRefId = this.toolCallToRef[input.toolCallId]
+    if (existingRefId && this.refs[existingRefId]) {
+      return {
+        refRecord: this.refs[existingRefId],
+        wrappedContent: wrappedTextContent,
+        didWrapHsa,
+        detectedFault,
+        pinnedArtifactKey: detectedFault ? artifactKey : undefined,
+      }
+    }
+    const isErrorPayload = input.isError || isShellErrorOutput(input.toolName, rawText)
+    // Record lightweight metadata in memory only; defer disk writes until an eligible
+    // cold payload is actually folded so errors, hot/pinned results, and pre-redaction
+    // outputs from other tool_result hooks never touch disk.
+    this.toolCallMeta[input.toolCallId] = {
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+      artifactKey,
+      summaryTarget,
+      isError: isErrorPayload,
+      hasNonText,
+    }
+    return {
+      wrappedContent: wrappedTextContent,
+      didWrapHsa,
+      detectedFault,
+      pinnedArtifactKey: detectedFault ? artifactKey : undefined,
+    }
+  }
+  // shortcut: this reads Pi's message objects positionally (role/content/toolCallId), so a Pi
+  // release that changes message shape or collapses system messages would need a re-check;
+  // 1.5.0's restoreSystemMessages keeps history stable today.
+  projectMessages(messages, runtimeInfo) {
+    const boundary = this.observeRequest(messages, runtimeInfo)
+    let analysis = this.analyzeColdCandidates(messages, runtimeInfo)
+    let gateDecision = this.evaluateCandidatesGate(analysis, runtimeInfo)
+    // When forced by a hard ceiling or local high-water mark (not normal break-even),
+    // fold more deeply in that single forced flush (narrowing the hot token cap to 15%
+    // while strictly preserving minHotWindowTurns, errors, and pinned artifacts) so tight
+    // budgets take fewer deep flushes instead of bouncing off the ceiling repeatedly.
+    const deepHotRatio = Math.min(this.config.hotWindowMaxRatio, 0.15)
+    const atForcedCeiling =
+      gateDecision.reason === 'hard_ceiling' ||
+      gateDecision.reason === 'local_high_water' ||
+      (gateDecision.reason === 'below_min_batch' &&
+        runtimeInfo.contextWindow > 0 &&
+        ((gateDecision.mode === 'api' &&
+          analysis.totalTokens >= runtimeInfo.contextWindow * this.config.hardCeilingRatio) ||
+          (gateDecision.mode === 'local' &&
+            analysis.totalTokens / runtimeInfo.contextWindow >= this.config.localHighWaterRatio)))
+    if (atForcedCeiling && deepHotRatio < this.config.hotWindowMaxRatio) {
+      const deepAnalysis = this.analyzeColdCandidates(messages, runtimeInfo, deepHotRatio)
+      const deepDecision = this.evaluateCandidatesGate(deepAnalysis, runtimeInfo)
+      if (deepDecision.shouldFlush && deepAnalysis.candidates.length > 0) {
+        analysis = deepAnalysis
+        gateDecision = deepDecision
+      }
+    }
+    let didFlush = false
+    let foldedInBatch = 0
+    let reclaimedTokens = 0
+    const foldedRefs = []
+    // Cooldown: folding two turns in a row invalidates the cache twice for one task,
+    // unless the ceiling is close enough that folding is not a choice.
+    const coolingDown =
+      this.requestsSinceFlush < this.config.minimumRequestsSinceCompaction && !atForcedCeiling
+    // Price the ledger with the same cache ratio the gate resolved (a runtime override
+    // wins over config), or the debt model and the break-even test price one fold
+    // differently and the two halves of a single economic decision disagree.
+    const effectiveCachePriceRatio = runtimeInfo.cachePriceRatio ?? this.config.cachePriceRatio
+    // A request that reads the folded prefix instead of rewriting it pays the last fold down.
+    this.debt.repay(gateDecision.suffixTokensS * (1 - effectiveCachePriceRatio))
+    const debtBlocks =
+      this.debt.outstanding > 0 &&
+      gateDecision.expectedSavings < this.debt.outstanding &&
+      !atForcedCeiling
+    // After the initial fold, only a new user message may start another economic generation.
+    const generationBlocked =
+      this.config.stableGeneration && !atForcedCeiling && this.flushCount > 0 && !boundary
+    // Surface the engine-side blocker; debt and cooldown retain their existing priority.
+    if (
+      gateDecision.shouldFlush &&
+      analysis.candidates.length > 0 &&
+      (coolingDown || debtBlocks || generationBlocked)
+    ) {
+      gateDecision = {
+        ...gateDecision,
+        suppressedBy: debtBlocks ? 'debt' : coolingDown ? 'cooldown' : 'generation',
+      }
+    }
+    if (
+      gateDecision.shouldFlush &&
+      analysis.candidates.length > 0 &&
+      !coolingDown &&
+      !debtBlocks &&
+      !generationBlocked
+    ) {
+      for (const candidate of analysis.candidates) {
+        const ref = this.persistCandidateRef(candidate)
+        foldedRefs.push(ref)
+        this.foldedMap[candidate.toolCallId] = ref.handle
+        this.updateManifestStatus(ref.refId, 'folded')
+        reclaimedTokens += candidate.savingsTokens
+        foldedInBatch += 1
+      }
+      this.flushCount += 1
+      this.tokensSavedTotal += reclaimedTokens
+      this.requestsSinceFlush = 0
+      this.debt.accrue(analysis.totalTokens - reclaimedTokens, effectiveCachePriceRatio)
+      didFlush = true
+    }
+    const applied = this.applyFoldedMap(messages)
+    return {
+      messages: applied.messages,
+      didFlush,
+      didModify: applied.didModify,
+      foldedInBatch,
+      reclaimedTokens,
+      foldedRefs,
+      gateDecision,
+      checkpoint: didFlush ? this.exportCheckpoint() : undefined,
+    }
+  }
+  pageInAndPin(refId, startLine, endLine) {
+    const trimmed = refId.trim()
+    const maxBytes = this.config.maxReadRefBytes > 0 ? this.config.maxReadRefBytes : undefined
+    if (trimmed === 'manifest') {
+      const formatted = this.store.formatManifest(this.manifest, startLine, endLine, { maxBytes })
+      const rangeHeader =
+        startLine !== undefined || endLine !== undefined || formatted.truncated
+          ? `[L2 Manifest | lines ${formatted.startLine}-${formatted.endLine} of ${formatted.totalLines}]\n`
+          : `[L2 Manifest | ${this.manifest.length} entries]\n`
+      const footer = this.formatTruncationFooter('manifest', formatted, maxBytes)
+      return {
+        found: true,
+        isManifest: true,
+        refId: 'manifest',
+        text: `${rangeHeader}${formatted.text}${footer}`,
+        pinned: false,
+        faultRecorded: false,
+        truncated: formatted.truncated,
+        nextStartLine: formatted.nextStartLine,
+      }
+    }
+    const ref = this.refs[trimmed]
+    const readResult = this.store.readRef(trimmed, startLine, endLine, { maxBytes })
+    if (!readResult.found) {
+      return {
+        found: false,
+        isManifest: false,
+        refId: trimmed,
+        text: readResult.error ?? `Reference "${trimmed}" not found.`,
+        pinned: false,
+        faultRecorded: false,
+      }
+    }
+    let pinned = false
+    let faultRecorded = false
+    let artifactKey
+    if (ref) {
+      artifactKey = ref.artifactKey
+      // Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap.
+      this.pinnedArtifacts.add(ref.artifactKey)
+      pinned = true
+      if (Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
+        this.faultCount += 1
+        faultRecorded = true
+      }
+      this.updateManifestStatus(ref.refId, 'pinned')
+    }
+    const headerLabel = ref ? `${ref.toolName} ${ref.summaryTarget}` : trimmed
+    const header = `[Ref #${trimmed} | ${headerLabel} | lines ${readResult.startLine}-${readResult.endLine} of ${readResult.totalLines}]`
+    const footer = this.formatTruncationFooter(trimmed, readResult, maxBytes)
+    return {
+      found: true,
+      isManifest: false,
+      refId: trimmed,
+      text: `${header}\n${readResult.text}${footer}`,
+      ref,
+      artifactKey,
+      pinned,
+      faultRecorded,
+      truncated: readResult.truncated,
+      nextStartLine: readResult.nextStartLine,
+      checkpoint: pinned ? this.exportCheckpoint() : undefined,
+    }
+  }
+  /**
+   * `piTokensBefore` is Pi's own pre-compaction count (CompactionPreparation.tokensBefore), the
+   * same number its threshold rule uses. vmem never judges "am I over the line" on its own
+   * chars/4 estimate: mixing the two scales is what let it cancel compactions it could not clear.
+   */
+  canEmergencyFold(messages, runtimeInfo, piTokensBefore) {
+    const { candidates, totalTokens } = this.analyzeColdCandidates(messages, runtimeInfo)
+    let reclaimableTokens = 0
+    for (const candidate of candidates) {
+      reclaimableTokens += candidate.savingsTokens
+    }
+    const projectedTokensAfter = Math.max(0, totalTokens - reclaimableTokens)
+    const minBatch = runtimeInfo.minBatchTokens ?? this.config.minBatchTokens
+    const ceiling = runtimeInfo.contextWindow > 0 ? runtimeInfo.contextWindow * 0.92 : Infinity
+    // Pi's measured count decides "are we over the line"; vmem's chars/4 estimate only says
+    // how much folding could reclaim, and reclaim is discounted so estimator optimism cannot
+    // cancel a compaction Pi already decided was necessary.
+    const before =
+      typeof piTokensBefore === 'number' && piTokensBefore > 0 ? piTokensBefore : totalTokens
+    const clearsCeiling = before - EMERGENCY_RECLAIM_DISCOUNT * reclaimableTokens < ceiling
+    // Anti-thrash floor: never fold a token-light batch that leaves the ceiling untouched.
+    const meaningfulBatch =
+      reclaimableTokens >= minBatch ||
+      (runtimeInfo.contextWindow > 0 && before >= runtimeInfo.contextWindow * 0.95)
+    return {
+      canFold: candidates.length > 0 && reclaimableTokens > 0 && meaningfulBatch && clearsCeiling,
+      candidateCount: candidates.length,
+      reclaimableTokens,
+      projectedTokensBefore: totalTokens,
+      projectedTokensAfter,
+    }
+  }
+  forceBatchFold(messages, runtimeInfo) {
+    const { candidates } = this.analyzeColdCandidates(messages, runtimeInfo)
+    let foldedCount = 0
+    let reclaimedTokens = 0
+    const foldedRefs = []
+    if (candidates.length > 0) {
+      this.observeRequest(messages, runtimeInfo)
+      for (const candidate of candidates) {
+        const ref = this.persistCandidateRef(candidate)
+        foldedRefs.push(ref)
+        this.foldedMap[candidate.toolCallId] = ref.handle
+        this.updateManifestStatus(ref.refId, 'folded')
+        reclaimedTokens += candidate.savingsTokens
+        foldedCount += 1
+      }
+      this.flushCount += 1
+      this.tokensSavedTotal += reclaimedTokens
+      this.requestsSinceFlush = 0
+    }
+    const applied = this.applyFoldedMap(messages)
+    return {
+      messages: applied.messages,
+      didFlush: foldedCount > 0,
+      foldedCount,
+      reclaimedTokens,
+      foldedRefs,
+      checkpoint: foldedCount > 0 ? this.exportCheckpoint() : undefined,
+    }
+  }
+  pinArtifact(artifactKey) {
+    const trimmed = artifactKey.trim()
+    if (!trimmed) {
+      return false
+    }
+    const alreadyPinned = this.pinnedArtifacts.has(trimmed)
+    this.pinnedArtifacts.add(trimmed)
+    return !alreadyPinned
+  }
+  unpinArtifact(artifactKey) {
+    return this.pinnedArtifacts.delete(artifactKey.trim())
+  }
+  isPinned(artifactKey) {
+    return this.pinnedArtifacts.has(artifactKey)
+  }
+  getPinnedArtifacts() {
+    return [...this.pinnedArtifacts].sort()
+  }
+  getFoldedMap() {
+    return { ...this.foldedMap }
+  }
+  getManifestText(startLine, endLine) {
+    return this.store.formatManifest(this.manifest, startLine, endLine).text
+  }
+  getStats() {
+    return {
+      sessionId: this.config.sessionId,
+      mode: this.config.mode,
+      refsCount: Object.keys(this.refs).length,
+      foldedCount: Object.keys(this.foldedMap).length,
+      pinnedCount: this.pinnedArtifacts.size,
+      flushCount: this.flushCount,
+      faultCount: this.faultCount,
+      tokensSavedTotal: this.tokensSavedTotal,
+      horizonSamples: this.horizon.samples,
+      cacheDebtTokens: this.debt.outstanding,
+      pinnedArtifacts: this.getPinnedArtifacts(),
+    }
+  }
+  exportCheckpoint() {
+    const refsCopy = {}
+    for (const [id, record] of Object.entries(this.refs)) {
+      refsCopy[id] = { ...record }
+    }
+    return {
+      version: 1,
+      sessionId: this.config.sessionId,
+      nextRefSeq: this.nextRefSeq,
+      foldedMap: { ...this.foldedMap },
+      pinnedArtifacts: this.getPinnedArtifacts(),
+      refs: refsCopy,
+      toolCallToRef: { ...this.toolCallToRef },
+      manifest: this.manifest.map((entry) => ({ ...entry })),
+      flushCount: this.flushCount,
+      faultCount: this.faultCount,
+      tokensSavedTotal: this.tokensSavedTotal,
+      horizon: this.horizon.snapshot(),
+      cacheDebt: this.debt.snapshot(),
+      requestsSinceFlush: this.requestsSinceFlush,
+      userMessageCount: this.userMessageCount,
+      userMessageCountKnown: this.userMessageCountKnown,
+    }
+  }
+  restoreFromCheckpoints(entries) {
+    const diskFloor = this.store.getMaxRefSeq() + 1
+    let latest
+    for (const entry of entries) {
+      if (isCheckpointObject(entry) && entry.sessionId === this.config.sessionId) {
+        latest = entry
+      }
+    }
+    if (!latest) {
+      this.nextRefSeq = Math.max(this.nextRefSeq, diskFloor)
+      return false
+    }
+    this.nextRefSeq = Math.max(latest.nextRefSeq, diskFloor)
+    this.foldedMap = { ...latest.foldedMap }
+    this.pinnedArtifacts = new Set(latest.pinnedArtifacts)
+    this.refs = {}
+    for (const [id, record] of Object.entries(latest.refs)) {
+      this.refs[id] = { ...record }
+    }
+    this.toolCallToRef = { ...latest.toolCallToRef }
+    this.manifest = latest.manifest.map((entry) => ({ ...entry }))
+    this.flushCount = latest.flushCount
+    this.faultCount = latest.faultCount
+    this.tokensSavedTotal = latest.tokensSavedTotal
+    if (latest.horizon) {
+      this.horizon.restore(latest.horizon)
+    }
+    this.debt.restore(latest.cacheDebt)
+    if (typeof latest.requestsSinceFlush === 'number') {
+      this.requestsSinceFlush = latest.requestsSinceFlush
+    }
+    this.userMessageCount =
+      typeof latest.userMessageCount === 'number' ? latest.userMessageCount : 0
+    this.userMessageCountKnown =
+      typeof latest.userMessageCount === 'number' &&
+      (latest.userMessageCountKnown ?? latest.userMessageCount > 0)
+    return true
+  }
+  hasFoldedArtifact(artifactKey) {
+    for (const toolCallId of Object.keys(this.foldedMap)) {
+      const refId = this.toolCallToRef[toolCallId]
+      if (!refId) continue
+      const ref = this.refs[refId]
+      if (ref && ref.artifactKey === artifactKey) {
+        return true
+      }
+    }
+    return false
+  }
+  updateManifestStatus(refId, status) {
+    const entry = this.manifest.find((item) => item.refId === refId)
+    if (entry && entry.status !== 'error') {
+      entry.status = status
+    }
+  }
+  formatTruncationFooter(refId, result, maxBytes) {
+    if (!result.truncated || !maxBytes) {
+      return ''
+    }
+    if (result.nextStartLine !== undefined) {
+      return `\n[... truncated at ${formatByteSize(maxBytes)} | Call read_ref("${refId}", startLine=${result.nextStartLine}) for remaining lines]`
+    }
+    return `\n[... truncated at ${formatByteSize(maxBytes)} on line ${result.endLine} of ${result.totalLines}]`
+  }
+  persistCandidateRef(candidate) {
+    const existingId = this.toolCallToRef[candidate.toolCallId]
+    if (existingId && this.refs[existingId]) {
+      return this.refs[existingId]
+    }
+    this.nextRefSeq = Math.max(this.nextRefSeq, this.store.getMaxRefSeq() + 1)
+    const seq = this.nextRefSeq++
+    const refId = formatRefId(seq)
+    const written = this.store.writeRef(refId, candidate.rawText)
+    const handle = formatPagedOutHandle(
+      refId,
+      candidate.toolName,
+      candidate.summaryTarget,
+      written.lines,
+      written.bytes,
+      candidate.provenance
+    )
+    const timestamp = new Date().toISOString()
+    const record = {
+      refId,
+      toolCallId: candidate.toolCallId,
+      toolName: candidate.toolName,
+      artifactKey: candidate.artifactKey,
+      summaryTarget: candidate.summaryTarget,
+      filePath: written.filePath,
+      lines: written.lines,
+      bytes: written.bytes,
+      estimatedTokens: estimateTextTokens(candidate.rawText),
+      isError: false,
+      foldable: true,
+      createdAt: timestamp,
+      handle,
+      contentSha256: written.sha256,
+    }
+    this.refs[refId] = record
+    this.toolCallToRef[candidate.toolCallId] = refId
+    this.manifest.push({
+      seq,
+      refId,
+      toolCallId: candidate.toolCallId,
+      toolName: candidate.toolName,
+      artifactKey: candidate.artifactKey,
+      summaryTarget: candidate.summaryTarget,
+      lines: written.lines,
+      bytes: written.bytes,
+      isError: false,
+      status: 'folded',
+      timestamp,
+    })
+    return record
+  }
+  /** A new user message is a task boundary: vmem does not read plan steps. */
+  observeRequest(messages, runtimeInfo) {
+    const users =
+      runtimeInfo?.sessionUserMessageCount ?? messages.filter((m) => m.role === 'user').length
+    const boundary =
+      this.userMessageCountKnown &&
+      users > this.userMessageCount &&
+      (this.userMessageCount > 0 || this.flushCount > 0)
+    this.userMessageCount = users
+    this.userMessageCountKnown = true
+    this.horizon.observeRequest(boundary)
+    this.requestsSinceFlush += 1
+    return boundary
+  }
+  /** Measured horizon when there is one; the first fold gets a wider berth (no cache debt yet). */
+  gateConfig() {
+    const measured = this.horizon.estimate()
+    if (measured.requests <= 0) {
+      return this.config
+    }
+    const scale = this.getStats().flushCount === 0 ? this.config.firstCompactionRequestScale : 1
+    return { ...this.config, estimatedRemainingTurns: measured.requests * scale }
+  }
+  evaluateCandidatesGate(analysis, runtimeInfo) {
+    let coldTokensB = 0
+    let suffixTokensS = 0
+    if (analysis.candidates.length > 0) {
+      for (const candidate of analysis.candidates) {
+        coldTokensB += candidate.savingsTokens
+      }
+      const earliestIndex = analysis.candidates[0].index
+      for (let j = earliestIndex + 1; j < analysis.projectedTokensPerMessage.length; j++) {
+        suffixTokensS += analysis.projectedTokensPerMessage[j] ?? 0
+      }
+    }
+    return evaluateGate({
+      coldTokensB,
+      suffixTokensS,
+      totalTokens: analysis.totalTokens,
+      runtime: runtimeInfo,
+      config: this.gateConfig(),
+    })
+  }
+  analyzeColdCandidates(messages, runtimeInfo, hotWindowMaxRatioOverride) {
+    const charsPerToken = runtimeInfo.charsPerToken ?? 4
+    const projectedTokensPerMessage = new Array(messages.length)
+    // Tool schemas are billed but live outside the system prompt; counting them keeps the
+    // gate honest as plugins are added (see RuntimeContextInfo.toolTokens).
+    const measuredTotalTokens =
+      Number.isFinite(runtimeInfo.measuredTokens) && runtimeInfo.measuredTokens >= 0
+        ? runtimeInfo.measuredTokens
+        : undefined
+    let totalTokens =
+      measuredTotalTokens ?? (runtimeInfo.systemPromptTokens ?? 0) + (runtimeInfo.toolTokens ?? 0)
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i]
+      let msgTokens
+      if (msg.role === 'system' && runtimeInfo.systemPromptTokens !== undefined) {
+        // System prompt tokens are accounted for once via runtimeInfo.systemPromptTokens.
+        msgTokens = 0
+      } else if (
+        isToolResultMessage(msg) &&
+        Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)
+      ) {
+        const handle = this.foldedMap[msg.toolCallId]
+        msgTokens = estimateTextTokens(handle, charsPerToken) + 4
+      } else {
+        msgTokens = estimateMessageTokens(msg, charsPerToken)
+      }
+      projectedTokensPerMessage[i] = msgTokens
+      if (measuredTotalTokens === undefined) totalTokens += msgTokens
+    }
+    const effectiveHotRatio = hotWindowMaxRatioOverride ?? this.config.hotWindowMaxRatio
+    const maxHotTokens =
+      runtimeInfo.contextWindow > 0 && effectiveHotRatio > 0
+        ? Math.floor(runtimeInfo.contextWindow * effectiveHotRatio)
+        : undefined
+    const hotStartIndex = computeHotStartIndex(messages, this.config.hotWindowTurns, {
+      projectedTokensPerMessage,
+      maxHotTokens,
+      minHotTurns: this.config.minHotWindowTurns,
+    })
+    const candidates = []
+    const seenToolCallIds = new Set()
+    let recoveredToolInputs
+    for (let i = 0; i < hotStartIndex; i++) {
+      const msg = messages[i]
+      if (!isToolResultMessage(msg)) {
+        continue
+      }
+      if (msg.isError === true) {
+        continue
+      }
+      if (Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) {
+        continue
+      }
+      if (msg.toolName === 'read_ref') {
+        continue
+      }
+      const meta = this.toolCallMeta[msg.toolCallId]
+      if (meta?.isError || meta?.hasNonText) {
+        continue
+      }
+      const { text, hasNonText } = extractTextAndMedia(msg.content)
+      if (hasNonText) {
+        continue
+      }
+      const existingRefId = this.toolCallToRef[msg.toolCallId]
+      const existingRef = existingRefId ? this.refs[existingRefId] : undefined
+      let toolName = existingRef?.toolName ?? meta?.toolName ?? msg.toolName ?? 'tool'
+      let artifactKey = existingRef?.artifactKey ?? meta?.artifactKey
+      let summaryTarget = existingRef?.summaryTarget ?? meta?.summaryTarget
+      if (!artifactKey || !summaryTarget) {
+        if (!recoveredToolInputs) {
+          recoveredToolInputs = extractToolCallInputsFromMessages(messages)
+        }
+        const recovered = recoveredToolInputs.get(msg.toolCallId)
+        if (recovered?.name && toolName === 'tool') {
+          toolName = recovered.name
+        }
+        const info = extractArtifactInfo(toolName, recovered?.input ?? {})
+        artifactKey = artifactKey ?? info.artifactKey
+        summaryTarget = summaryTarget ?? info.summaryTarget
+      }
+      if (toolName === 'read_ref' || isShellErrorOutput(toolName, text)) {
+        continue
+      }
+      if (this.pinnedArtifacts.has(artifactKey)) {
+        continue
+      }
+      // Prove the saving before claiming it: a tool call seen twice in one projection
+      // maps to one artifact, and a result that already reads as its own handle has
+      // nothing left to reclaim. Both used to be counted as fresh savings.
+      if (seenToolCallIds.has(msg.toolCallId)) {
+        continue
+      }
+      if (this.foldedMap[msg.toolCallId] === text) {
+        continue
+      }
+      seenToolCallIds.add(msg.toolCallId)
+      const estimatedTokens = estimateTextTokens(text, charsPerToken)
+      if (estimatedTokens < this.config.minFoldableTokens) {
+        continue
+      }
+      // A codemode result's tool name says nothing about what the script ran.
+      const provenance = formatCodemodeProvenance(msg.nestedCalls)
+      const previewHandle =
+        existingRef?.handle ??
+        formatPagedOutHandle(
+          'obs_000',
+          toolName,
+          summaryTarget,
+          countLines(text),
+          Buffer.byteLength(text, 'utf8'),
+          provenance
+        )
+      const rawTokens = projectedTokensPerMessage[i] ?? 0
+      const handleTokens = estimateTextTokens(previewHandle, charsPerToken) + 4
+      const savingsTokens = rawTokens - handleTokens
+      if (savingsTokens <= 0) {
+        continue
+      }
+      candidates.push({
+        index: i,
+        toolCallId: msg.toolCallId,
+        toolName,
+        artifactKey,
+        summaryTarget,
+        provenance,
+        rawText: text,
+        rawTokens,
+        savingsTokens,
+      })
+    }
+    return { candidates, projectedTokensPerMessage, totalTokens }
+  }
+  applyFoldedMap(messages) {
+    let didModify = false
+    const projected = messages.map((msg) => {
+      if (
+        isToolResultMessage(msg) &&
+        Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)
+      ) {
+        didModify = true
+        const handle = this.foldedMap[msg.toolCallId]
+        const replacement = [{ type: 'text', text: handle }]
+        return {
+          ...msg,
+          content: replacement,
+        }
+      }
+      return msg
+    })
+    return { messages: projected, didModify }
+  }
+}
+//# sourceMappingURL=engine.js.map

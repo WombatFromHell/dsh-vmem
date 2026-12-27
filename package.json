@@ -1,0 +1,64 @@
+{
+  "name": "dsh-vmem",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "Virtual-memory compaction and lossless recall for DeepSeek Harness; adapted from pi-vcc.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./lib/*": "./lib/*",
+    "./src/*": "./src/*"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "DESIGN.md",
+    "NOTICE"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "compaction",
+    "recall",
+    "vmem",
+    "vcc",
+    "deterministic",
+    "no-llm"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.js test/vmem-core/*.test.js",
+    "test:e2e": "DSH_E2E=1 node --test test/vmem-e2e.test.js",
+    "lint": "node scripts/check-mermaid.mjs && prettier --check \"**/*.md\" && tsc --noEmit",
+    "format": "prettier --write \"**/*.md\" && biome format --write index.js lib src test scripts"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.4 <0.4.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-commands": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-compaction-basic": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
+    "@deepseek-ai/schemastery": "3.20.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^24.19.5",
+    "happy-dom": "^21.0.4",
+    "mermaid": "^12.4.1",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

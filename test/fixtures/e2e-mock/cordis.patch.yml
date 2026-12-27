@@ -1,0 +1,3 @@
+- insert:
+    - id: e2e-mock
+      name: dsh-vmem-e2e-mock
