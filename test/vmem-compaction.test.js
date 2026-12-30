@@ -59,8 +59,8 @@ test('DSH VMEM summary converts messages and preserves recall links', async () =
   assert.ok(!text.includes('system noise'))
 })
 
-test('DSH VMEM summary carries the previous framed summary', async () => {
-  const { session, messages, events } = fixture()
+test('DSH VMEM summary merges the previous framed summary into sections', async () => {
+  const { session, events } = fixture()
   events.push({
     seq: events.length + 1,
     type: 'compaction/summary',
@@ -68,13 +68,26 @@ test('DSH VMEM summary carries the previous framed summary', async () => {
       summary: [
         {
           type: 'text',
-          text: '<compacted-summary>\n## Task\nold task\n## Carried Forward\nold state\n</compacted-summary>',
+          text: [
+            '<compacted-summary>',
+            '## Task',
+            'old task',
+            '## Files Modified / Examined',
+            '- read: src/legacy.ts',
+            '## Recall',
+            '- #3: vmem_recall({ expand: [3] })',
+            '</compacted-summary>',
+          ].join('\n'),
         },
       ],
     },
   })
-  const text = await buildVmemSummary(session, { messages: [messages[1]] })
-  assert.match(text, /## Carried Forward\n[\s\S]*old task/)
+  const text = await buildVmemSummary(session, { messages: [] })
+  assert.match(text, /^## Task\nold task$/m)
+  assert.match(text, /src\/legacy\.ts/)
+  assert.match(text, /^- #3:/m)
+  assert.equal((text.match(/^## Carried Forward$/gm) ?? []).length, 1)
+  assert.match(text, /## Carried Forward\n- \(merged into sections above\)/)
   assert.ok(!text.includes('<compacted-summary>'))
 })
 

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { decodeChunkedBlob } from '../src/vmem-core/blob.js'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const fixture = path.join(repo, 'test', 'fixtures', 'e2e-mock')
@@ -113,7 +114,13 @@ test('real DSH profile folds, recalls, and reads a ref', {
     )
     const checkpoint = JSON.parse(readFileSync(path.join(store, 'checkpoint.json'), 'utf8'))
     assert.match(checkpoint.foldedMap['e2e-large-call'] ?? '', /Paged out #obs_001/)
-    const ref = readFileSync(path.join(store, 'refs', 'obs_001.txt'), 'utf8')
+    const anchors = readFileSync(path.join(store, 'refs', 'manifest.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    const anchor = anchors.find((entry) => entry.refId === 'obs_001')
+    assert.ok(anchor, 'obs_001 is missing from the ref manifest')
+    const ref = decodeChunkedBlob(readFileSync(path.join(store, 'blobs', `${anchor.sha256}.zst`)))
     assert.match(ref, /E2E_LARGE_MARKER:/)
   } finally {
     rmSync(root, { recursive: true, force: true })

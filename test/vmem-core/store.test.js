@@ -18,14 +18,15 @@ describe('formatCodemodeProvenance', () => {
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { sliceTextLines, VirtualContextStore } from '../../src/vmem-core/store.js'
@@ -52,15 +53,13 @@ describe('VirtualContextStore security, immutability, and bounds', () => {
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
-  it('blocks symlink traversal on storageRoot, sessionDir, refsDir, and ref target files', () => {
+  it('blocks symlink traversal on storageRoot, sessionDir, refsDir, and blobsDir', () => {
     const tempDir = mkdtempSync(
       path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-symlink-')
     )
     try {
       const outsideDir = path.join(tempDir, 'outside')
       mkdirSync(outsideDir, { recursive: true })
-      const secretFile = path.join(outsideDir, 'secret.txt')
-      writeFileSync(secretFile, 'TOP_SECRET_VALUE', 'utf8')
       // 1. Symlinked refsDir pointing outside the store
       const root1 = path.join(tempDir, 'store1')
       const store1 = new VirtualContextStore(root1, 's1')
@@ -70,20 +69,12 @@ describe('VirtualContextStore security, immutability, and bounds', () => {
       const read1 = store1.readRef('obs_001')
       assert.equal(read1.found, false)
       assert.match(read1.error ?? '', /Unsafe storage directory/)
-      // 2. Symlinked ref target file pointing to outside secret
+      // 2. Symlinked blobsDir pointing outside the store
       const root2 = path.join(tempDir, 'store2')
       const store2 = new VirtualContextStore(root2, 's2')
-      mkdirSync(store2.refsDir, { recursive: true })
-      symlinkSync(secretFile, path.join(store2.refsDir, 'obs_001.txt'))
-      const read2 = store2.readRef('obs_001')
-      assert.equal(read2.found, false)
-      assert.doesNotMatch(read2.text, /TOP_SECRET_VALUE/)
-      assert.match(read2.error ?? '', /symlink/i)
-      assert.throws(
-        () => store2.writeRef('obs_001', 'overwrite', { allowOverwrite: true }),
-        /symlink/i
-      )
-      assert.equal(readFileSync(secretFile, 'utf8'), 'TOP_SECRET_VALUE')
+      mkdirSync(store2.sessionDir, { recursive: true })
+      symlinkSync(outsideDir, store2.blobsDir)
+      assert.throws(() => store2.writeRef('obs_001', 'attacker'), /Unsafe storage directory/)
       // 3. Symlinked storageRoot itself
       const root3 = path.join(tempDir, 'store3-link')
       symlinkSync(outsideDir, root3)
@@ -141,6 +132,20 @@ describe('VirtualContextStore security, immutability, and bounds', () => {
     assert.equal(invalidRanges.endLine, 3)
     assert.equal(invalidRanges.text, 'a\nb\nc')
   })
+  it('handles malformed line ranges on archived refs', () => {
+    const tempDir = mkdtempSync(path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-range-'))
+    try {
+      const store = new VirtualContextStore(tempDir, 'range-session')
+      store.writeRef('obs_001', 'a\nb\nc')
+      const read = store.readRef('obs_001', Number.NaN, Number.NaN)
+      assert.equal(read.found, true)
+      assert.equal(read.startLine, 1)
+      assert.equal(read.endLine, 3)
+      assert.equal(read.text, 'a\nb\nc')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
   it('prunes expired sessions while preserving active, recent, and symlinked entries', () => {
     const tempDir = mkdtempSync(path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-prune-'))
     try {
@@ -177,5 +182,130 @@ describe('VirtualContextStore security, immutability, and bounds', () => {
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+  it('stores content-addressed chunked-zstd blobs, deduplicates payloads, and anchors them in JSONL', () => {
+    const tempDir = mkdtempSync(path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-blob-'))
+    try {
+      const store = new VirtualContextStore(tempDir, 'blob-session')
+      const payload = Array.from(
+        { length: 2500 },
+        (_, i) => `line ${i + 1}: ${'chunked zstd payload '.repeat(6)}${i % 17}`
+      ).join('\n')
+      const first = store.writeRef('obs_001', payload)
+      const second = store.writeRef('obs_002', payload)
+      assert.equal(first.sha256, second.sha256)
+      assert.equal(first.filePath, second.filePath)
+      assert.equal(readdirSync(store.blobsDir).length, 1, 'identical content shares one blob')
+      assert.match(path.basename(first.filePath), /^[a-f0-9]{64}\.zst$/)
+      assert.ok(
+        statSync(first.filePath).size < Buffer.byteLength(payload, 'utf8') / 5,
+        'repetitive payload should compress substantially'
+      )
+      const manifestLines = readFileSync(store.manifestPath, 'utf8').trim().split('\n')
+      assert.equal(manifestLines.length, 2)
+      const anchors = manifestLines.map((line) => JSON.parse(line))
+      assert.equal(anchors[0].refId, 'obs_001')
+      assert.equal(anchors[1].refId, 'obs_002')
+      assert.equal(anchors[0].sha256, first.sha256)
+      assert.equal(anchors[1].sha256, first.sha256)
+      assert.ok(anchors[0].chunkCount > 1, 'large payload spans multiple zstd chunks')
+      // Full read and a cross-chunk line slice both reconstruct exactly.
+      const full = store.readRef('obs_002')
+      assert.equal(full.found, true)
+      assert.equal(full.text, payload)
+      assert.equal(full.totalLines, 2500)
+      const expectedSlice = payload.split('\n').slice(1199, 1210).join('\n')
+      const ranged = store.readRef('obs_001', 1200, 1210)
+      assert.equal(ranged.found, true)
+      assert.equal(ranged.text, expectedSlice)
+      assert.equal(ranged.startLine, 1200)
+      assert.equal(ranged.endLine, 1210)
+      // Byte cap pagination still returns an exact nextStartLine.
+      const capped = store.readRef('obs_001', 1200, 1210, { maxBytes: 120 })
+      assert.equal(capped.truncated, true)
+      assert.ok(Buffer.byteLength(capped.text, 'utf8') <= 120)
+      assert.equal(capped.nextStartLine, capped.endLine + 1)
+      const remainder = store.readRef('obs_001', capped.nextStartLine, 1210)
+      assert.equal(remainder.text.split('\n').length, 1210 - capped.nextStartLine + 1)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+  it('supports empty, trailing-newline, emoji, and huge single-line payloads', () => {
+    const tempDir = mkdtempSync(path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-utf8-'))
+    try {
+      const store = new VirtualContextStore(tempDir, 'utf8-session')
+      const cases = ['', 'a\n', '\n', '🚀'.repeat(50_000)]
+      cases.forEach((text, index) => {
+        const id = `obs_${String(index + 1).padStart(3, '0')}`
+        store.writeRef(id, text)
+        const result = store.readRef(id)
+        assert.equal(result.found, true)
+        assert.equal(result.text, text)
+      })
+      const giant = store.readRef('obs_004', 1, 1, { maxBytes: 25 })
+      assert.equal(giant.truncated, true)
+      assert.equal(giant.text, '🚀'.repeat(6))
+      assert.ok(Buffer.byteLength(giant.text, 'utf8') <= 25)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+  it('ignores obsolete obs_NNN.txt refs, keeps manifest last-write-wins, and skips malformed rows', () => {
+    const tempDir = mkdtempSync(
+      path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-manifest-')
+    )
+    try {
+      const store = new VirtualContextStore(tempDir, 'manifest-session')
+      mkdirSync(store.refsDir, { recursive: true })
+      writeFileSync(path.join(store.refsDir, 'obs_003.txt'), 'obsolete payload', 'utf8')
+      assert.equal(store.getMaxRefSeq(), 0)
+      const obsolete = store.readRef('obs_003')
+      assert.equal(obsolete.found, false)
+      assert.equal(obsolete.text, '')
+      store.writeRef('obs_004', 'first version')
+      store.writeRef('obs_004', 'second version', { allowOverwrite: true })
+      writeFileSync(store.manifestPath, `${readFileSync(store.manifestPath, 'utf8')}not-json\n`)
+      assert.equal(store.getMaxRefSeq(), 4)
+      assert.equal(store.readRef('obs_004').text, 'second version')
+      assert.equal(readdirSync(store.blobsDir).length, 2)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+  it('fails closed on corrupt blobs and symlinked blob/manifest targets', () => {
+    const tempDir = mkdtempSync(
+      path.join(process.cwd() + '/.pi/test-tmp/', 'pi-vmem-store-corrupt-')
+    )
+    try {
+      const store = new VirtualContextStore(tempDir, 'corrupt-session')
+      const first = store.writeRef('obs_001', 'payload to corrupt')
+      writeFileSync(first.filePath, 'corrupt bytes', 'utf8')
+      const badRead = store.readRef('obs_001')
+      assert.equal(badRead.found, false)
+      assert.match(badRead.error ?? '', /corrupt/i)
+      assert.throws(
+        () => store.writeRef('obs_002', 'payload to corrupt'),
+        /integrity failure/i,
+        'an existing corrupt content-addressed blob is never silently reused'
+      )
+      const otherStore = new VirtualContextStore(tempDir, 'symlink-session')
+      const written = otherStore.writeRef('obs_001', 'secure payload')
+      const outside = path.join(tempDir, 'outside-secret.txt')
+      writeFileSync(outside, 'TOP_SECRET', 'utf8')
+      unlinkSync(written.filePath)
+      symlinkSync(outside, written.filePath)
+      const symlinkRead = otherStore.readRef('obs_001')
+      assert.equal(symlinkRead.found, false)
+      assert.doesNotMatch(symlinkRead.text, /TOP_SECRET/)
+      assert.match(symlinkRead.error ?? '', /symlink/i)
+      const manifestStore = new VirtualContextStore(tempDir, 'manifest-link-session')
+      manifestStore.writeRef('obs_001', 'ok')
+      unlinkSync(manifestStore.manifestPath)
+      symlinkSync(outside, manifestStore.manifestPath)
+      assert.match(manifestStore.readRef('obs_001').error ?? '', /symlink/i)
+      assert.throws(() => manifestStore.writeRef('obs_002', 'nope'), /symlink/i)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
 })
-//# sourceMappingURL=store.test.js.map

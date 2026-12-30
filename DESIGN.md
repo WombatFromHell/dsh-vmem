@@ -95,28 +95,39 @@ Forced paths are explicit; an overflow retry still requires a successful surface
 ```mermaid
 flowchart LR
   DSH["DSH session JSONL<br/>raw history + recall"] --> ENG["VirtualContextEngine"]
-  ENG --> |atomic write-once| REF["refs/obs_NNN.txt"]
+  ENG --> |jsonl anchor append| MAN["refs/manifest.jsonl<br/>refId -> sha256"]
+  ENG --> |chunked zstd, atomic write-once| BLOB["blobs/<sha256>.zst"]
   ENG --> |atomic checkpoint| CKPT["checkpoint.json"]
   RT["VmemRuntime"] --> |request metrics| MET["metrics.jsonl"]
   CKPT --> |restore + reconcile| ENG
-  REF --> |read_ref pages + pins| ENG
+  MAN --> |read_ref resolves anchor| ENG
+  BLOB --> |read_ref decompresses range, pins| ENG
 ```
 
+Observation payloads are immutable content-addressed blobs. Identical content within a
+session shares one `<sha256>.zst` file; each `obs_NNN` anchor is a JSONL row in
+`refs/manifest.jsonl` (last valid row per ref wins, preserving overwrite semantics).
+The blob is a versioned binary container whose index splits text into 64 KiB
+line-aligned chunks, each independently zstd-compressed (or stored raw when
+compression expands it). `read_ref` verifies the header against its manifest anchor,
+seeks only overlapping chunks through the filename offset table, and reconstructs the
+requested line range. Ref lookup is manifest-only; obsolete `.txt` refs are not read.
+
 `VMEM_STORAGE_ROOT` can relocate the store. DSH's append-only session JSONL remains
-the source of truth for raw history and recall. Ref and checkpoint writes use
-atomic/no-follow operations and reject unsafe targets.
+the source of truth for raw history and recall. Manifest, blob, and checkpoint writes
+use atomic/no-follow operations and reject unsafe targets.
 
 ## 6. Supported surfaces
 
-| Surface                             | Behavior                                                                                                               |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `read_ref`                          | Read a ref or manifest, page by line range, and pin the artifact.                                                      |
-| `vmem_recall`                       | Search active lineage or full log, with query, expansion, pagination, scope, touched mode, line ranges, and byte caps. |
-| `/vmem`                             | Report folding, pinning, and cache-debt status.                                                                        |
-| `/vmem-fold`                        | Force one cold-tool-result fold batch.                                                                                 |
-| `/vmem-recall`                      | Expose recall as a human command.                                                                                      |
-| `/vcc`, `/vcc-recall`, `vcc_recall` | Legacy compatibility aliases; `/vcc` is a preview, not the default summarizer.                                         |
-| Compaction `summarize()`            | Deterministic summary with task, files, ranked execution anchors, recall links, and current-state sections.            |
+| Surface                             | Behavior                                                                                                                     |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `read_ref`                          | Read a ref or manifest, page by line range, and pin the artifact.                                                            |
+| `vmem_recall`                       | Search active lineage or full log, with query, expansion, pagination, scope, touched mode, line ranges, and byte caps.       |
+| `/vmem`                             | Report folding, pinning, and cache-debt status.                                                                              |
+| `/vmem-fold`                        | Force one cold-tool-result fold batch.                                                                                       |
+| `/vmem-recall`                      | Expose recall as a human command.                                                                                            |
+| `/vcc`, `/vcc-recall`, `vcc_recall` | Legacy compatibility aliases; `/vcc` is a preview, not the default summarizer.                                               |
+| Compaction `summarize()`            | Deterministic summary with task, files, deduplicated ranked anchors, merged prior sections, recall links, and current state. |
 
 ## 7. Configuration
 

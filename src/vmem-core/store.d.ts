@@ -54,11 +54,17 @@ export declare class VirtualContextStore {
     readonly sanitizedSessionId: string;
     readonly sessionDir: string;
     readonly refsDir: string;
+    readonly blobsDir: string;
+    readonly manifestPath: string;
     readonly metricsPath: string;
     constructor(storageRoot: string, sessionId: string);
-    getRefPath(refId: string): string;
+    getBlobPath(sha256: string): string;
+    private loadAnchors;
     getMaxRefSeq(): number;
+    private verifyOrWriteBlob;
+    private appendAnchor;
     writeRef(refId: string, content: string, options?: WriteRefOptions): StoredRefWriteResult;
+    private readAnchoredRef;
     readRef(refId: string, startLine?: number, endLine?: number, options?: ReadRefOptions): StoredRefReadResult;
     formatManifest(entries: readonly ManifestEntry[], startLine?: number, endLine?: number, options?: ReadRefOptions): StoredRefReadResult;
     /**

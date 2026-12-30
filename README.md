@@ -8,12 +8,17 @@ session recall and compatibility aliases from the earlier pi-vcc port.
 - The `dsh-vmem` service extends `BasicCompactionEngine`, retaining its pressure
   thresholds, region selection, shrink gate, retry handling, and summary events.
   In the default `vmem` compaction mode, `summarize()` builds a deterministic
-  VMEM summary from DSH messages and does not call an LLM.
+  VMEM summary from DSH messages and does not call an LLM. Repeated compactions
+  merge prior sections with deduplication instead of nesting the previous summary.
 - Cold, foldable tool results are replaced on the DSH surface by
   `[Paged out #obs_N]` handles. Original payloads remain in the session event log
-  and in a write-once ref store under `.dsh/vmem` (or `VMEM_STORAGE_ROOT`).
-  `read_ref` pages and pins archived payloads; checkpoints and refs use atomic,
-  no-follow writes and reject symlink traversal.
+  and in a compact content-addressed ref store under `.dsh/vmem` (or
+  `VMEM_STORAGE_ROOT`). Folded payloads are stored as chunked-zstd blobs
+  (`blobs/<sha256>.zst`) anchored by `obs_NNN -> sha256` rows in
+  `refs/manifest.jsonl`; identical payloads share one blob. `read_ref` decompresses
+  only the chunks covering the requested range, pages and pins archived payloads,
+  and checkpoints, manifests, and blobs use atomic, no-follow writes and reject
+  symlink traversal.
 - `vmem_recall` searches live and shadowed history, including full-content
   expansion with line ranges and byte caps. `/vmem` reports folding/cache-debt
   state, `/vmem-fold` forces a fold batch, and `/vmem-recall` exposes recall as a

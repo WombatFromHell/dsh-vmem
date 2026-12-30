@@ -223,7 +223,8 @@ describe('VirtualContextEngine', () => {
       const otherAfter = afterSecondFlush.messages.find((m) => m.toolCallId === 'tc_other_1')
       // Pinned tc_auth_2 was never written to disk, so tc_other_1 receives obs_002.
       assert.match(otherAfter.content[0].text, /^\[Paged out #obs_002 \| read src\/other\.ts \|/)
-      assert.deepEqual(readdirSync(engine.store.refsDir).sort(), ['obs_001.txt', 'obs_002.txt'])
+      assert.deepEqual(readdirSync(engine.store.refsDir).sort(), ['manifest.jsonl'])
+      assert.equal(readdirSync(engine.store.blobsDir).length, 2)
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
@@ -286,7 +287,8 @@ describe('VirtualContextEngine', () => {
       // Cold non-error tool result IS folded and is the ONLY file written to disk!
       const coldMsg = forced.messages.find((m) => m.toolCallId === 'tc_cold_ok')
       assert.match(coldMsg.content[0].text, /^\[Paged out #obs_001 \| read src\/app\.ts \|/)
-      assert.deepEqual(readdirSync(engine.store.refsDir), ['obs_001.txt'])
+      assert.deepEqual(readdirSync(engine.store.refsDir), ['manifest.jsonl'])
+      assert.equal(readdirSync(engine.store.blobsDir).length, 1)
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
@@ -630,8 +632,9 @@ describe('VirtualContextEngine', () => {
       const folded = engine.forceBatchFold(messages, { contextWindow: 200_000 })
       assert.equal(folded.didFlush, true)
       assert.equal(folded.foldedCount, 1)
-      assert.deepEqual(readdirSync(engine.store.refsDir), ['obs_001.txt'])
-      const onDisk = readFileSync(path.join(engine.store.refsDir, 'obs_001.txt'), 'utf8')
+      assert.deepEqual(readdirSync(engine.store.refsDir), ['manifest.jsonl'])
+      assert.equal(readdirSync(engine.store.blobsDir).length, 1)
+      const onDisk = engine.store.readRef('obs_001').text
       assert.match(onDisk, /\[REDACTED\]/)
       assert.doesNotMatch(onDisk, /sk-live-secret-99999/)
     } finally {
@@ -676,7 +679,7 @@ describe('VirtualContextEngine', () => {
       assert.equal(forkedEngine.restoreFromCheckpoints([ckptA]), false)
       assert.deepEqual(forkedEngine.getFoldedMap(), {})
       // 2. Switching to an earlier branch of the SAME session with no checkpoint must NOT
-      // overwrite obs_001.txt on disk; new folds must start at obs_002!
+      // overwrite obs_001 on disk; new folds must start at obs_002!
       const engineB = new VirtualContextEngine({
         sessionId: 'session-alpha',
         storageRoot: tempDir,
